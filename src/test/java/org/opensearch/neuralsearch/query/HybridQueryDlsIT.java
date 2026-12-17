@@ -4,7 +4,9 @@
  */
 package org.opensearch.neuralsearch.query;
 
+import static org.hamcrest.Matchers.containsString;
 import static org.junit.Assume.assumeTrue;
+import static org.opensearch.neuralsearch.util.HybridQueryUtil.HYBRID_QUERY_MUST_BE_TOP_LEVEL_MESSAGE;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -119,17 +121,18 @@ public class HybridQueryDlsIT extends BaseNeuralSearchIT {
         assertTrue(refused.getMessage(), refused.getMessage().contains("global aggregations are not supported when DLS is activated"));
     }
 
-    public void testDlsSupportsSuggestionBearingHybridRequest() throws Exception {
+    public void testDlsRefusesTermSuggestionOnHybridRequest() throws Exception {
+        // Without DLS a term suggester on a hybrid request returns its candidates as usual.
         Map<String, Object> adminResponseWithSuggest = performSearch(hybridRequestWithSuggest(), false);
         assertHitIds(adminResponseWithSuggest, ALL_DOCUMENT_IDS);
         assertSuggestionContains(adminResponseWithSuggest, "allowed-label-suggest", "document");
 
-        Map<String, Object> restrictedResponseWithSuggest = performSearch(hybridRequestWithSuggest(), true);
-        assertHitIds(restrictedResponseWithSuggest, ALLOWED_DOCUMENT_IDS);
-        // This verifies that a suggestion-bearing hybrid request remains compatible with DLS. Term-dictionary candidate
-        // filtering is existing Security plugin behavior and is outside this regression test's scope, so the absence of
-        // suggestions sourced only from blocked documents is intentionally not asserted here.
-        assertSuggestionContains(restrictedResponseWithSuggest, "allowed-label-suggest", "document");
+        // Under DLS the security plugin refuses it outright (security#6840): term and phrase suggesters draw their
+        // candidates from the index's term dictionary and statistics rather than from the documents the user may see, so
+        // running one would read the restricted documents. The hybrid request is refused like any other query. The
+        // completion suggester is not restricted.
+        ResponseException refused = expectThrows(ResponseException.class, () -> performRequest(hybridRequestWithSuggest(), true));
+        assertTrue(refused.getMessage(), refused.getMessage().contains("Term and phrase suggestions are not supported"));
     }
 
     public void testDlsCombinesWithExistingHybridFilter() throws Exception {
@@ -225,6 +228,54 @@ public class HybridQueryDlsIT extends BaseNeuralSearchIT {
 
         Map<String, Object> restrictedMixedResponse = performFusedSearch(fusedKnnAndNeuralRequest(modelId), true);
         assertHitIds(restrictedMixedResponse, PUBLIC_ALLOWED_DOCUMENT_IDS);
+    }
+
+    /**
+     * Collapse with inner hits expands each group through a sub-search of {@code bool{must: hybrid, filter: <group>}}, which
+     * core builds itself and which re-enters the plugin's request filter and shard check. DLS adds the user's filter on top.
+     * Both layers are OpenSearch's own wrapping, not the user's, so the request must be served, with DLS applied to the groups
+     * and to the hits inside them.
+     */
+    public void testDlsServesClassicHybridWithCollapseInnerHits() throws Exception {
+        Map<String, Object> adminResponse = performSearch(hybridRequestWithCollapseInnerHits(), false);
+        assertNoFailedShards(adminResponse);
+        assertEquals(
+            Map.of("alpha", Set.of("allowed-alpha", "blocked-alpha"), "beta", Set.of("allowed-beta", "blocked-beta")),
+            innerHitIdsByGroup(adminResponse)
+        );
+
+        Map<String, Object> restrictedResponse = performSearch(hybridRequestWithCollapseInnerHits(), true);
+        assertNoFailedShards(restrictedResponse);
+        assertEquals(Map.of("alpha", Set.of("allowed-alpha"), "beta", Set.of("allowed-beta")), innerHitIdsByGroup(restrictedResponse));
+    }
+
+    /**
+     * A hybrid the user wrote in a boosting query's positive clause is refused by the shard, and DLS adding its filter around
+     * the query must neither hide the hybrid from that check nor change the answer.
+     */
+    public void testDlsRefusesBoostingPositiveHybridOnTheShard() throws Exception {
+        for (boolean asDlsUser : new boolean[] { false, true }) {
+            Map<String, Object> error = expectRefusal(boostingPositiveHybridRequest(), asDlsUser);
+            assertEquals("as the DLS user: " + asDlsUser, "search_phase_execution_exception", error.get("type"));
+            Map<String, Object> rootCause = asList(error.get("root_cause")).get(0);
+            assertEquals("as the DLS user: " + asDlsUser, "illegal_argument_exception", rootCause.get("type"));
+            assertThat(
+                "as the DLS user: " + asDlsUser,
+                (String) rootCause.get("reason"),
+                containsString(HYBRID_QUERY_MUST_BE_TOP_LEVEL_MESSAGE)
+            );
+        }
+    }
+
+    /** The 400 a refused request answers with, sent without a search pipeline: the refusal does not depend on one. */
+    private Map<String, Object> expectRefusal(String requestBody, boolean asDlsUser) throws IOException {
+        ResponseException refused = expectThrows(ResponseException.class, () -> performRequest(requestBody, asDlsUser, false));
+        assertEquals(
+            "as the DLS user: " + asDlsUser,
+            RestStatus.BAD_REQUEST.getStatus(),
+            refused.getResponse().getStatusLine().getStatusCode()
+        );
+        return asMap(responseAsMap(refused.getResponse()).get("error"));
     }
 
     private void deleteObjects(List<String> endpoints) throws IOException {
@@ -627,6 +678,62 @@ public class HybridQueryDlsIT extends BaseNeuralSearchIT {
             """, modelId);
     }
 
+    private String hybridRequestWithCollapseInnerHits() {
+        return """
+            {
+              "size": 10,
+              "query": {
+                "hybrid": {
+                  "queries": [
+                    { "term": { "signal": "alpha" } },
+                    { "term": { "signal": "beta" } }
+                  ]
+                }
+              },
+              "collapse": {
+                "field": "signal",
+                "inner_hits": { "name": "by_signal", "size": 10 }
+              }
+            }
+            """;
+    }
+
+    private String boostingPositiveHybridRequest() {
+        return """
+            {
+              "size": 10,
+              "query": {
+                "boosting": {
+                  "positive": {
+                    "hybrid": {
+                      "queries": [
+                        { "term": { "signal": "alpha" } },
+                        { "term": { "signal": "beta" } }
+                      ]
+                    }
+                  },
+                  "negative": { "term": { "visibility": "private" } },
+                  "negative_boost": 0.5
+                }
+              }
+            }
+            """;
+    }
+
+    /** Each collapsed group's key, mapped to the ids of the hits its inner hits returned. */
+    private Map<String, Set<String>> innerHitIdsByGroup(Map<String, Object> responseBody) {
+        Map<String, Set<String>> idsByGroup = new java.util.HashMap<>();
+        for (Map<String, Object> hit : asList(asMap(responseBody.get("hits")).get("hits"))) {
+            String group = (String) ((List<?>) asMap(hit.get("fields")).get("signal")).get(0);
+            Map<String, Object> innerHits = asMap(asMap(asMap(hit.get("inner_hits")).get("by_signal")).get("hits"));
+            Set<String> ids = asList(innerHits.get("hits")).stream()
+                .map(innerHit -> (String) innerHit.get("_id"))
+                .collect(Collectors.toSet());
+            assertNull("each group must appear once: " + group, idsByGroup.put(group, ids));
+        }
+        return idsByGroup;
+    }
+
     private void assertHitIds(Map<String, Object> responseBody, Set<String> expectedIds) {
         assertNoFailedShards(responseBody);
 
@@ -690,7 +797,8 @@ public class HybridQueryDlsIT extends BaseNeuralSearchIT {
     private String roleBody() throws IOException {
         try (XContentBuilder builder = XContentFactory.jsonBuilder()) {
             builder.startObject()
-                .field("cluster_permissions", List.of("cluster:admin/opensearch/ml/predict"))
+                // msearch: collapse with inner hits expands its groups through a multi-search sent as the same user
+                .field("cluster_permissions", List.of("cluster:admin/opensearch/ml/predict", "indices:data/read/msearch"))
                 .startArray("index_permissions")
                 .startObject()
                 .field("index_patterns", List.of(INDEX_NAME))
