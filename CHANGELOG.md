@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 ### Features
 
 ### Enhancements
+* [Seismic] Reduce per-document allocations during sparse search and preserve document ID order beyond 2^24 ([#2141](https://github.com/opensearch-project/neural-search/pull/2141))
 * [Hybrid Query] Allow `sort: [_score, <field>]` without `collapse` and page it with `search_after`, also fixes per-sub-query windows for field sorts, #2042 ([#2082](https://github.com/opensearch-project/neural-search/pull/2082))
 
 ### Bug Fixes
@@ -24,6 +25,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 * [Hybrid Query] Fixed hybrid query without search pipeline, it runs run fusion mode with default techniques ([#2084](https://github.com/opensearch-project/neural-search/pull/2084))
 * [Hybrid Query] Fix inaccurate hits.total.value on hybrid queries with a small size, caused by top-k heap eviction feeding min-competitive-score pruning before track_total_hits' threshold was reached ([opensearch-project/OpenSearch#22823](https://github.com/opensearch-project/OpenSearch/issues/22823))
 * [Seismic] Fix seismic search skipping documents or scoring them with another document's vector on a forward-index cache miss, and returning no hits on OpenSearch 3.11 ([#2130](https://github.com/opensearch-project/neural-search/pull/2130))
+* [Hybrid Query] Keep collecting competitive collapse groups after reaching the `track_total_hits` threshold ([#2137](https://github.com/opensearch-project/neural-search/pull/2137))
 
 ### Infrastructure
 - Add SPDX license header checker and missing headers ([#1970](https://github.com/opensearch-project/neural-search/pull/1970))
